@@ -246,6 +246,7 @@ mod compat;
 #[cfg(feature = "__compress")]
 mod compress;
 mod condition;
+mod cors;
 mod default_headers;
 mod err_handlers;
 mod from_fn;
@@ -258,6 +259,7 @@ pub use self::compress::Compress;
 pub use self::{
     compat::Compat,
     condition::Condition,
+    cors::Cors,
     default_headers::DefaultHeaders,
     err_handlers::{ErrorHandlerResponse, ErrorHandlers},
     from_fn::{from_fn, Next},
@@ -283,7 +285,8 @@ mod tests {
                 Ok(ErrorHandlerResponse::Response(res.map_into_left_body()))
             }))
             .wrap(Logger::default())
-            .wrap(NormalizePath::new(TrailingSlash::Trim));
+            .wrap(NormalizePath::new(TrailingSlash::Trim))
+            .wrap(Cors::permissive());
 
         let _ = App::new()
             .wrap(NormalizePath::new(TrailingSlash::Trim))
@@ -293,7 +296,12 @@ mod tests {
             }))
             .wrap(DefaultHeaders::new().add(("X-Test2", "X-Value2")))
             .wrap(Condition::new(true, DefaultHeaders::new()))
-            .wrap(Compat::new(Logger::default()));
+            .wrap(Compat::new(Logger::default()))
+            .wrap(Cors::permissive());
+
+        let _ = App::new()
+            .wrap(Cors::permissive())
+            .wrap(Logger::default());
 
         #[cfg(feature = "__compress")]
         {
@@ -301,6 +309,7 @@ mod tests {
             let _ = App::new().wrap(Logger::default()).wrap(Compress::default());
             let _ = App::new().wrap(Compat::new(Compress::default()));
             let _ = App::new().wrap(Condition::new(true, Compat::new(Compress::default())));
+            let _ = App::new().wrap(Cors::permissive()).wrap(Compress::default());
         }
     }
 }
