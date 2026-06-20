@@ -22,7 +22,7 @@ use pin_project_lite::pin_project;
 use regex::Regex;
 #[cfg(not(feature = "unicode"))]
 use regex_lite::Regex;
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::{format_description::{self, well_known::Rfc3339, OwnedFormatItem}, OffsetDateTime};
 
 use crate::{
     body::{BodySize, MessageBody},
@@ -63,19 +63,38 @@ use crate::{
 /// -------- | -----------
 /// `%%` | The percent sign
 /// `%a` | Peer IP address (or IP address of reverse proxy if used)
+/// `%{r}a` | "Real IP" remote address **\***
 /// `%t` | Time when the request started processing (in RFC 3339 format)
+/// `%{format}t` | Time with custom format (uses `time` crate's format description syntax, e.g., `%{%Y-%m-%d %H:%M:%S}t`)
 /// `%r` | First line of request (Example: `GET /test HTTP/1.1`)
+/// `%m` | Request method (Example: `GET`, `POST`)
+/// `%H` | HTTP version (Example: `HTTP/1.1`)
+/// `%U` | Request URL path
+/// `%q` | Query string (without the leading `?`, or `-` if empty)
 /// `%s` | Response status code
 /// `%b` | Size of response in bytes, including HTTP headers
 /// `%T` | Time taken to serve the request, in seconds to 6 decimal places
 /// `%D` | Time taken to serve the request, in milliseconds
-/// `%U` | Request URL
-/// `%{r}a` | "Real IP" remote address **\***
 /// `%{FOO}i` | `request.headers["FOO"]`
 /// `%{FOO}o` | `response.headers["FOO"]`
 /// `%{FOO}e` | `env_var["FOO"]`
 /// `%{FOO}xi` | [Custom request replacement](Logger::custom_request_replace) labelled "FOO"
 /// `%{FOO}xo` | [Custom response replacement](Logger::custom_response_replace) labelled "FOO"
+///
+/// # Custom Time Format
+/// The `%{format}t` syntax accepts format descriptions from the `time` crate.
+/// Common format specifiers:
+/// - `%Y` - 4-digit year (e.g., 2024)
+/// - `%m` - 2-digit month (01-12)
+/// - `%d` - 2-digit day (01-31)
+/// - `%H` - 2-digit hour (00-23)
+/// - `%M` - 2-digit minute (00-59)
+/// - `%S` - 2-digit second (00-59)
+///
+/// Example: `%{%Y-%m-%d %H:%M:%S}t` produces `2024-01-15 14:30:00`
+///
+/// See the [`time` crate documentation](https://time-rs.github.io/book/api/format-description.html)
+/// for the full format specification.
 ///
 /// # Security
 /// **\*** "Real IP" remote address is calculated using
@@ -531,7 +550,7 @@ impl Format {
     /// Returns `None` if the format string syntax is incorrect.
     pub fn new(s: &str) -> Format {
         log::trace!("Access log format: {}", s);
-        let fmt = Regex::new(r"%(\{([A-Za-z0-9\-_]+)\}([aioe]|x[io])|[%atPrUsbTD]?)").unwrap();
+        let fmt = Regex::new(r"%(\{([^}]*)\}([aioet]|x[io])|[%atmHrUsbTDq]?)").unwrap();
 
         let mut idx = 0;
         let mut results = Vec::new();
@@ -544,12 +563,27 @@ impl Format {
             idx = m.end();
 
             if let Some(key) = cap.get(2) {
-                results.push(match cap.get(3).unwrap().as_str() {
+                let spec = cap.get(3).unwrap().as_str();
+                results.push(match spec {
                     "a" => {
                         if key.as_str() == "r" {
                             FormatText::RealIpRemoteAddr
                         } else {
                             unreachable!("regex and code mismatch")
+                        }
+                    }
+                    "t" => {
+                        let fmt_str = key.as_str();
+                        match format_description::parse(fmt_str) {
+                            Ok(items) => FormatText::RequestTimeFmt(items),
+                            Err(err) => {
+                                log::warn!(
+                                    "Invalid time format string `{}`: {}, using RFC 3339 instead",
+                                    fmt_str,
+                                    err
+                                );
+                                FormatText::RequestTime
+                            }
                         }
                     }
                     "i" => FormatText::RequestHeader(HeaderName::try_from(key.as_str()).unwrap()),
@@ -566,6 +600,9 @@ impl Format {
                     "a" => FormatText::RemoteAddr,
                     "t" => FormatText::RequestTime,
                     "r" => FormatText::RequestLine,
+                    "m" => FormatText::RequestMethod,
+                    "H" => FormatText::HttpVersion,
+                    "q" => FormatText::QueryString,
                     "s" => FormatText::ResponseStatus,
                     "b" => FormatText::ResponseSize,
                     "U" => FormatText::UrlPath,
@@ -593,6 +630,10 @@ enum FormatText {
     Percent,
     RequestLine,
     RequestTime,
+    RequestTimeFmt(OwnedFormatItem),
+    RequestMethod,
+    HttpVersion,
+    QueryString,
     ResponseStatus,
     ResponseSize,
     Time,
@@ -723,6 +764,21 @@ impl FormatText {
             }
             FormatText::UrlPath => *self = FormatText::Str(req.path().to_string()),
             FormatText::RequestTime => *self = FormatText::Str(now.format(&Rfc3339).unwrap()),
+            FormatText::RequestTimeFmt(ref fmt) => {
+                *self = FormatText::Str(now.format(fmt).unwrap_or_else(|_| "-".to_owned()));
+            }
+            FormatText::RequestMethod => *self = FormatText::Str(req.method().to_string()),
+            FormatText::HttpVersion => {
+                *self = FormatText::Str(format!("{:?}", req.version()))
+            }
+            FormatText::QueryString => {
+                let qs = req.query_string();
+                *self = FormatText::Str(if qs.is_empty() {
+                    "-".to_owned()
+                } else {
+                    qs.to_owned()
+                });
+            }
             FormatText::RequestHeader(ref name) => {
                 let s = if let Some(val) = req.headers().get(name) {
                     String::from_utf8_lossy(val.as_bytes()).into_owned()
@@ -776,7 +832,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        http::{header, StatusCode},
+        http::{header, Method, StatusCode},
         test::{self, TestRequest},
         HttpResponse,
     };
@@ -1058,5 +1114,187 @@ mod tests {
 
         let req = TestRequest::default().to_srv_request();
         srv.call(req).await.unwrap();
+    }
+
+    #[actix_rt::test]
+    async fn test_custom_time_format() {
+        let mut format = Format::new("%{%Y-%m-%d %H:%M:%S}t");
+        let req = TestRequest::default().to_srv_request();
+
+        let now = OffsetDateTime::now_utc();
+        for unit in &mut format.0 {
+            unit.render_request(now, &req);
+        }
+
+        let req = TestRequest::default().to_http_request();
+        let res = ServiceResponse::new(req, HttpResponse::Ok().force_close().finish());
+        for unit in &mut format.0 {
+            unit.render_response(&res);
+        }
+
+        let render = |fmt: &mut fmt::Formatter<'_>| {
+            for unit in &format.0 {
+                unit.render(fmt, 1024, now)?;
+            }
+            Ok(())
+        };
+        let s = format!("{}", FormatDisplay(&render));
+        let expected = now
+            .format(&format_description::parse("%Y-%m-%d %H:%M:%S").unwrap())
+            .unwrap();
+        assert_eq!(s, expected);
+    }
+
+    #[actix_rt::test]
+    async fn test_request_method() {
+        let mut format = Format::new("%m");
+        let req = TestRequest::default()
+            .method(Method::POST)
+            .to_srv_request();
+
+        let now = OffsetDateTime::now_utc();
+        for unit in &mut format.0 {
+            unit.render_request(now, &req);
+        }
+
+        let req = TestRequest::default().to_http_request();
+        let res = ServiceResponse::new(req, HttpResponse::Ok().finish());
+        for unit in &mut format.0 {
+            unit.render_response(&res);
+        }
+
+        let render = |fmt: &mut fmt::Formatter<'_>| {
+            for unit in &format.0 {
+                unit.render(fmt, 1024, now)?;
+            }
+            Ok(())
+        };
+        let s = format!("{}", FormatDisplay(&render));
+        assert_eq!(s, "POST");
+    }
+
+    #[actix_rt::test]
+    async fn test_http_version() {
+        let mut format = Format::new("%H");
+        let req = TestRequest::default().to_srv_request();
+
+        let now = OffsetDateTime::now_utc();
+        for unit in &mut format.0 {
+            unit.render_request(now, &req);
+        }
+
+        let req = TestRequest::default().to_http_request();
+        let res = ServiceResponse::new(req, HttpResponse::Ok().finish());
+        for unit in &mut format.0 {
+            unit.render_response(&res);
+        }
+
+        let render = |fmt: &mut fmt::Formatter<'_>| {
+            for unit in &format.0 {
+                unit.render(fmt, 1024, now)?;
+            }
+            Ok(())
+        };
+        let s = format!("{}", FormatDisplay(&render));
+        assert!(s.contains("HTTP/1.1"));
+    }
+
+    #[actix_rt::test]
+    async fn test_query_string() {
+        let mut format = Format::new("%q");
+        let req = TestRequest::default()
+            .uri("/test?foo=bar&baz=qux")
+            .to_srv_request();
+
+        let now = OffsetDateTime::now_utc();
+        for unit in &mut format.0 {
+            unit.render_request(now, &req);
+        }
+
+        let req = TestRequest::default().to_http_request();
+        let res = ServiceResponse::new(req, HttpResponse::Ok().finish());
+        for unit in &mut format.0 {
+            unit.render_response(&res);
+        }
+
+        let render = |fmt: &mut fmt::Formatter<'_>| {
+            for unit in &format.0 {
+                unit.render(fmt, 1024, now)?;
+            }
+            Ok(())
+        };
+        let s = format!("{}", FormatDisplay(&render));
+        assert_eq!(s, "foo=bar&baz=qux");
+    }
+
+    #[actix_rt::test]
+    async fn test_query_string_empty() {
+        let mut format = Format::new("%q");
+        let req = TestRequest::default().uri("/test").to_srv_request();
+
+        let now = OffsetDateTime::now_utc();
+        for unit in &mut format.0 {
+            unit.render_request(now, &req);
+        }
+
+        let req = TestRequest::default().to_http_request();
+        let res = ServiceResponse::new(req, HttpResponse::Ok().finish());
+        for unit in &mut format.0 {
+            unit.render_response(&res);
+        }
+
+        let render = |fmt: &mut fmt::Formatter<'_>| {
+            for unit in &format.0 {
+                unit.render(fmt, 1024, now)?;
+            }
+            Ok(())
+        };
+        let s = format!("{}", FormatDisplay(&render));
+        assert_eq!(s, "-");
+    }
+
+    #[actix_rt::test]
+    async fn test_combined_custom_format() {
+        let mut format = Format::new("[%{%Y-%m-%d %H:%M:%S}t] %m %U -> %s");
+        let req = TestRequest::default()
+            .method(Method::GET)
+            .uri("/api/users")
+            .to_srv_request();
+
+        let now = OffsetDateTime::now_utc();
+        for unit in &mut format.0 {
+            unit.render_request(now, &req);
+        }
+
+        let req = TestRequest::default().to_http_request();
+        let res = ServiceResponse::new(req, HttpResponse::Ok().finish());
+        for unit in &mut format.0 {
+            unit.render_response(&res);
+        }
+
+        let render = |fmt: &mut fmt::Formatter<'_>| {
+            for unit in &format.0 {
+                unit.render(fmt, 1024, now)?;
+            }
+            Ok(())
+        };
+        let s = format!("{}", FormatDisplay(&render));
+        let expected_time = now
+            .format(&format_description::parse("%Y-%m-%d %H:%M:%S").unwrap())
+            .unwrap();
+        assert_eq!(s, format!("[{}] GET /api/users -> 200", expected_time));
+    }
+
+    #[actix_rt::test]
+    async fn test_preset_methods() {
+        let tiny = Logger::tiny();
+        let short = Logger::short();
+        let combined = Logger::combined();
+        let default = Logger::default();
+
+        assert!(Rc::ptr_eq(&tiny.0, &tiny.0));
+        assert!(Rc::ptr_eq(&short.0, &short.0));
+        assert!(Rc::ptr_eq(&combined.0, &combined.0));
+        assert!(Rc::ptr_eq(&default.0, &default.0));
     }
 }
