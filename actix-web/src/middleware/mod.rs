@@ -262,7 +262,7 @@ pub use self::{
     cors::Cors,
     default_headers::DefaultHeaders,
     err_handlers::{ErrorHandlerResponse, ErrorHandlers},
-    from_fn::{from_fn, Next},
+    from_fn::{from_fn, from_fn_with_state, Next},
     identity::Identity,
     logger::Logger,
     normalize::{NormalizePath, TrailingSlash},

@@ -53,6 +53,19 @@ use crate::{
 /// # ;
 /// ```
 ///
+/// Async closures are also supported:
+///
+/// ```
+/// use actix_web::{middleware::{from_fn, Next}, App, Error, body::MessageBody, dev::ServiceRequest};
+///
+/// App::new().wrap(from_fn(|req: ServiceRequest, next: Next<_>| async move {
+///     // pre-processing
+///     let res = next.call(req).await?;
+///     // post-processing
+///     Ok(res)
+/// }));
+/// ```
+///
 /// It is also possible to write a middleware that automatically uses extractors, similar to request
 /// handlers, by declaring them as the first parameters. As usual, **take care with extractors that
 /// consume the body stream**, since handlers will no longer be able to read it again without
@@ -80,7 +93,43 @@ use crate::{
 ///     // post-processing
 /// }
 /// # App::new().wrap(actix_web::middleware::from_fn(my_extracting_mw));
-pub fn from_fn<F, Es>(mw_fn: F) -> MiddlewareFn<F, Es> {
+pub fn from_fn<F>(mw_fn: F) -> MiddlewareFn<F, ()> {
+    MiddlewareFn {
+        mw_fn: Rc::new(mw_fn),
+        _phantom: PhantomData,
+    }
+}
+
+/// Wraps an async function with extractors to be used as a middleware.
+///
+/// This function is for middleware functions that use extractors as the first parameters.
+/// For middleware without extractors, use [`from_fn`] which has better type inference.
+///
+/// # Examples
+///
+/// ```
+/// # use std::collections::HashMap;
+/// # use actix_web::{
+/// #     App, Error,
+/// #     body::MessageBody,
+/// #     dev::{ServiceRequest, ServiceResponse},
+/// #     http::header::Accept,
+/// #     web::{Header, Query},
+/// # };
+/// use actix_web::middleware::{self, Next};
+///
+/// async fn my_extracting_mw(
+///     accept: Header<Accept>,
+///     query: Query<HashMap<String, String>>,
+///     req: ServiceRequest,
+///     next: Next<impl MessageBody>,
+/// ) -> Result<ServiceResponse<impl MessageBody>, Error> {
+///     next.call(req).await
+/// }
+///
+/// App::new().wrap(middleware::from_fn_with_state::<_, (Header<Accept>, Query<HashMap<String, String>>)>(my_extracting_mw));
+/// ```
+pub fn from_fn_with_state<F, Es>(mw_fn: F) -> MiddlewareFn<F, Es> {
     MiddlewareFn {
         mw_fn: Rc::new(mw_fn),
         _phantom: PhantomData,
@@ -345,5 +394,84 @@ mod tests {
         let req = test::TestRequest::default().to_request();
         let res = test::call_service(&app, req).await;
         assert!(res.headers().contains_key(header::WARNING));
+    }
+
+    #[actix_rt::test]
+    async fn async_fn_works() {
+        async fn add_header<B>(
+            req: ServiceRequest,
+            next: Next<B>,
+        ) -> Result<ServiceResponse<B>, Error> {
+            let mut res = next.call(req).await?;
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            Ok(res)
+        }
+
+        let app = test::init_service(App::new().wrap(from_fn(add_header)).default_service(web::to(
+            || async { HttpResponse::Ok().body("hi") },
+        )))
+        .await;
+
+        let req = test::TestRequest::default().to_request();
+        let res = test::call_service(&app, req).await;
+        assert!(res.headers().contains_key(header::CONTENT_TYPE));
+    }
+
+    #[actix_rt::test]
+    async fn async_closure_works() {
+        let app = test::init_service(
+            App::new()
+                .wrap(from_fn(|req: ServiceRequest, next: Next<_>| async move {
+                    let mut res = next.call(req).await?;
+                    res.headers_mut().insert(
+                        header::X_FRAME_OPTIONS,
+                        HeaderValue::from_static("DENY"),
+                    );
+                    Ok(res)
+                }))
+                .default_service(web::to(|| async { HttpResponse::Ok().body("hi") })),
+        )
+        .await;
+
+        let req = test::TestRequest::default().to_request();
+        let res = test::call_service(&app, req).await;
+        assert!(res.headers().contains_key(header::X_FRAME_OPTIONS));
+    }
+
+    #[actix_rt::test]
+    async fn multiple_from_fn_layers_async() {
+        async fn layer1<B>(
+            req: ServiceRequest,
+            next: Next<B>,
+        ) -> Result<ServiceResponse<B>, Error> {
+            let mut res = next.call(req).await?;
+            res.headers_mut()
+                .insert(header::AGE, HeaderValue::from_static("1"));
+            Ok(res)
+        }
+
+        async fn layer2<B>(
+            req: ServiceRequest,
+            next: Next<B>,
+        ) -> Result<ServiceResponse<B>, Error> {
+            let mut res = next.call(req).await?;
+            res.headers_mut()
+                .insert(header::ETAG, HeaderValue::from_static("\"abc\""));
+            Ok(res)
+        }
+
+        let app = test::init_service(
+            App::new()
+                .wrap(from_fn(layer1))
+                .wrap(from_fn(layer2))
+                .default_service(web::to(|| async { HttpResponse::Ok().body("hi") })),
+        )
+        .await;
+
+        let req = test::TestRequest::default().to_request();
+        let res = test::call_service(&app, req).await;
+        assert!(res.headers().contains_key(header::AGE));
+        assert!(res.headers().contains_key(header::ETAG));
     }
 }

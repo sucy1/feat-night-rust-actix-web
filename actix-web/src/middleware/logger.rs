@@ -107,6 +107,38 @@ impl Logger {
         }))
     }
 
+    /// Create `Logger` middleware with a minimal format: `%r -> %s (%b bytes in %Ts)`.
+    ///
+    /// Example output:
+    /// ```plain
+    /// GET /api/users HTTP/1.1 -> 200 (124 bytes in 0.001234s)
+    /// ```
+    pub fn tiny() -> Logger {
+        Self::new("%r -> %s (%b bytes in %Ts)")
+    }
+
+    /// Create `Logger` middleware with a short format: `%a "%r" %s %b %T`.
+    ///
+    /// Example output:
+    /// ```plain
+    /// 127.0.0.1 "GET /test HTTP/1.1" 200 20 0.001074
+    /// ```
+    pub fn short() -> Logger {
+        Self::new("%a \"%r\" %s %b %T")
+    }
+
+    /// Create `Logger` middleware with a combined format
+    /// (similar to Apache combined log format):
+    /// `%a - - [%t] "%r" %s %b "%{Referer}i" "%{User-Agent}i"`.
+    ///
+    /// Example output:
+    /// ```plain
+    /// 127.0.0.1 - - [2024-01-01T12:00:00Z] "GET /test HTTP/1.1" 200 20 "-" "curl/7.0"
+    /// ```
+    pub fn combined() -> Logger {
+        Self::new("%a - - [%t] \"%r\" %s %b \"%{Referer}i\" \"%{User-Agent}i\"")
+    }
+
     /// Ignore and do not log access info for specified path.
     pub fn exclude<T: Into<String>>(mut self, path: T) -> Self {
         Rc::get_mut(&mut self.0)
